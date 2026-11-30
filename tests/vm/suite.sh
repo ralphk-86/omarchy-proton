@@ -455,6 +455,52 @@ is "namespace exits through the torrent tunnel" "$(ip netns exec qbtvpn curl -4 
 is "host still exits from the home address" "$(myip)" "$HOME_IP"
 is "only lo and the tunnel are inside" "$(ip -n qbtvpn -o link show | awk -F': ' '{print $2}' | sort | paste -sd,)" "lo,pqbt0"
 yes "DNS inside the namespace uses the in-tunnel resolver" ip netns exec qbtvpn getent hosts only-in-tunnel.test
+
+# A clock moved forward after the handshake (at boot, a dual-boot machine whose
+# hardware clock holds local time starts hours off until time sync corrects
+# it) must not make a working tunnel look down: the handshake then seems older
+# than the system, and traffic through the tunnel decides. Each case starts a
+# new session first, so WireGuard's own re-handshake (every two minutes) cannot
+# fall inside it. A handshake limit of 30 s (instead of 240) for these cases:
+# on a system up for less than the limit, the uptime alone proves the
+# handshake fresh (tests/check.sh covers that), and traffic would not be asked.
+NTP_WAS=$(timedatectl show -p NTP --value 2>/dev/null)
+timedatectl set-ntp false >/dev/null 2>&1
+cp -a /etc/vpnkit/vpnkit.conf /root/suite-vpnkit.conf
+sed -i '/^#*HANDSHAKE_MAX_AGE=/d' /etc/vpnkit/vpnkit.conf; echo "HANDSHAKE_MAX_AGE=30" >> /etc/vpnkit/vpnkit.conf
+SKEW=0
+skewed_session() {  # a new torrent tunnel session, then the clock 6 h forward
+  systemctl restart qbt-netns.service
+  ip netns exec qbtvpn curl -4 -s --max-time 4 "$LOOKUP" >/dev/null   # the handshake
+  date -s "@$(( $(date +%s) + 21600 ))" >/dev/null; SKEW=$(( SKEW + 21600 ))
+}
+hs_state() { bash -c '. /usr/local/lib/vpnkit/common.sh; vpnkit_handshake_age "$1" | cut -d" " -f1' _ \
+               "$(ip netns exec qbtvpn wg show pqbt0 latest-handshakes | awk '{print $2}')"; }
+skewed_session
+is "clock 6 h forward: the handshake's age is unknown" "$(hs_state)" "skewed"
+is "status: the tunnel is still up" "$(status .qbt_tunnel)" "true"
+is "and names its exit" "$(status .qbt_ip)" "10.2.0.3"
+yes "the leak check's handshake check passes by traffic" \
+  bash -c 'vpn-verify 2>&1 | grep -q "PASS.* the clock was moved forward since the last handshake"'
+# Cut off: the peer moved to an address where no server answers. The exit
+# address is cached for a minute (as with a fresh handshake), so that goes too.
+skewed_session
+ip netns exec qbtvpn wg set pqbt0 peer "$(ip netns exec qbtvpn wg show pqbt0 peers)" endpoint 203.0.113.9:51820
+rm -f /run/qbt-netns-exit-ip
+is "a tunnel that carries nothing is down, however the clock moved" "$(status .qbt_tunnel)" "false"
+is "and has no exit address" "$(status .qbt_ip)" ""
+date -s "@$(( $(date +%s) - SKEW ))" >/dev/null
+[[ "$NTP_WAS" == yes ]] && timedatectl set-ntp true >/dev/null 2>&1
+cp -a /root/suite-vpnkit.conf /etc/vpnkit/vpnkit.conf; rm -f /root/suite-vpnkit.conf
+# A WireGuard server refuses a handshake stamped earlier than the newest it has
+# taken from that client (replay protection), and those were stamped hours
+# ahead: the server forgets the client, as a new session at a provider would.
+ip netns exec provider /tmp/wg-static set wgA peer "$(cat "$WG/torrent.pub")" remove
+ip netns exec provider /tmp/wg-static set wgA peer "$(cat "$WG/torrent.pub")" allowed-ips 10.2.0.3/32
+systemctl restart qbt-netns.service
+ip netns exec qbtvpn curl -4 -s --max-time 4 "$LOOKUP" >/dev/null
+is "clock back, tunnel rebuilt: up again" "$(status .qbt_tunnel)" "true"
+
 cp /usr/bin/sleep /usr/bin/qbittorrent        # stand-in for the real client
 as_user /usr/local/bin/qbittorrent 600 </dev/null >/dev/null 2>&1 &
 sleep 2

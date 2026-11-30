@@ -169,6 +169,44 @@ vpnkit_wg_get() {  # vpnkit_wg_get <file> <section> <key>
   ' "$1"
 }
 
+# How old is a WireGuard handshake? WireGuard stamps it with the wall clock,
+# so a clock moved forward after it makes a handshake of a minute ago look
+# hours old: at boot, a dual-boot machine whose hardware clock holds local
+# time starts hours off until time sync corrects it, and every tunnel built
+# before that looked down until its next handshake, two minutes later. A
+# handshake cannot be older than the running system, though. One that seems
+# to be proves the clock moved since, and its real age is then at most the
+# uptime (/proc/uptime never jumps, and counts suspend). Prints "<state> <s>":
+#   none    no handshake recorded
+#   fresh   younger than HANDSHAKE_MAX_AGE (when the clock moved: the system
+#           has been up for less than that, which is then the age printed)
+#   stale   older than HANDSHAKE_MAX_AGE
+#   skewed  the clock moved since, and the system has been up longer than
+#           HANDSHAKE_MAX_AGE (printed): the age is unknown. Judge the tunnel
+#           by traffic through it instead; WireGuard carries none on keys
+#           older than three minutes, so traffic proves a recent handshake.
+# Without a readable uptime, the age is taken as the clock says (fail closed).
+vpnkit_handshake_age() {  # vpnkit_handshake_age <latest-handshake> [<now> [<uptime>]]
+  case "${1:-}" in ''|*[!0-9]*) echo "none 0"; return 0 ;; esac
+  [ "$1" -gt 0 ] || { echo "none 0"; return 0; }
+  _hs_now=${2:-$(date +%s)}
+  _hs_up=${3-}
+  if [ -z "$_hs_up" ]; then
+    { read -r _hs_up _ < /proc/uptime; } 2>/dev/null || _hs_up=""
+    _hs_up=${_hs_up%%.*}
+  fi
+  _hs_age=$(( _hs_now - $1 ))
+  case "$_hs_up" in
+    ''|*[!0-9]*) ;;
+    *) # 10 s of slack for rounding: a real step is minutes or hours.
+       if [ "$_hs_age" -gt $(( _hs_up + 10 )) ]; then
+         if [ "$_hs_up" -lt "$HANDSHAKE_MAX_AGE" ]; then echo "fresh $_hs_up"; else echo "skewed $_hs_up"; fi
+         return 0
+       fi ;;
+  esac
+  if [ "$_hs_age" -lt "$HANDSHAKE_MAX_AGE" ]; then echo "fresh $_hs_age"; else echo "stale $_hs_age"; fi
+}
+
 # Server tag from a config's peer comment ("# SE#21" -> se-21,
 # "# US-NY#45" -> us-ny-45), or empty.
 vpnkit_server_tag() {  # vpnkit_server_tag <file>

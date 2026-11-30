@@ -136,6 +136,18 @@ Their headers explain each one; read them rather than guessing.
 - **A server that is up but silent does not show as `blocked`.** The interface
   still exists, so the panel reports CONNECTED and the external IP goes to
   unknown. Check the handshake age with `sudo wg show`, not the panel.
+- **A clock that was moved forward.** WireGuard stamps each handshake with the
+  wall clock, so a clock moved forward afterwards makes a handshake of a minute
+  ago look hours old. Typical case: a dual-boot machine whose hardware clock
+  holds local time boots hours off, and time sync corrects it a minute later
+  (`journalctl -b -u systemd-timesyncd`: "Initial clock synchronization", and
+  "Clock change detected" from systemd-resolved). Before 0.5.1 the torrent and
+  Firefox tunnels then showed as down for about two minutes after every boot,
+  until their next handshake. Since 0.5.1 a handshake that seems older than the
+  system is judged by traffic through the tunnel instead. The lasting fix is
+  on the machine, not in the plugin: both systems reading the hardware clock
+  the same way (`timedatectl set-local-rtc 1` on Linux, or UTC in Windows; ask
+  the user which, never both).
 
 ## What each kind of failure usually means
 

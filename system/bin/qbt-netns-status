@@ -61,7 +61,8 @@ ns_exit_ip() {  # ns_exit_ip <ns> <cache file> <tunnel up: true|false> <server>
   key="${4:--}:$(stat -Lc %i "/run/netns/$ns" 2>/dev/null)"
   if [[ -r "$cache" ]]; then
     age=$(( now - $(stat -c %Y "$cache" 2>/dev/null || echo 0) ))
-    if (( age < IPCACHE_TTL )); then
+    # Never one dated in the future: the clock was moved back since.
+    if (( age >= 0 && age < IPCACHE_TTL )); then
       { IFS= read -r line < "$cache"; } 2>/dev/null || line=""
       addr="${line%% *}"
       [[ "$addr" =~ ^[0-9.]+$ && "$line" == "$addr $key" ]] && { printf '%s' "$addr"; return 0; }
@@ -76,6 +77,29 @@ ns_exit_ip() {  # ns_exit_ip <ns> <cache file> <tunnel up: true|false> <server>
   [[ "$addr" =~ ^[0-9.]+$ ]] || addr=""
   [[ -n "$addr" ]] && printf '%s %s\n' "$addr" "$key" > "$cache" 2>/dev/null
   printf '%s' "$addr"
+}
+
+# Is a tunnel up? It needs its default route and a fresh handshake. When the
+# clock was moved forward since the handshake ("skewed", see
+# vpnkit_handshake_age), its age says nothing, and traffic decides instead:
+# the exit address, fetched through the tunnel. Prints "<up> <exit ip>"; a
+# tunnel that is down has no exit address, and its cache is dropped.
+# (It prints rather than sets variables: fewer shell states to follow for the
+# marketplace's static scan, which has a limit.)
+tunnel_state() {  # tunnel_state <ns> <route> <handshake> <cache file> <server>
+  local addr
+  if [[ "$2" == true ]]; then
+    case "$(vpnkit_handshake_age "$3" "$now")" in
+      fresh\ *)
+        addr=$(ns_exit_ip "$1" "$4" true "$5")
+        printf 'true %s\n' "$addr"; return 0 ;;
+      skewed\ *)
+        addr=$(ns_exit_ip "$1" "$4" true "$5")
+        if [[ -n "$addr" ]]; then printf 'true %s\n' "$addr"; return 0; fi ;;
+    esac
+  fi
+  ns_exit_ip "$1" "$4" false "$5"
+  printf 'false\n'
 }
 
 exists=false; route=false; handshake=0; endpoint=""; server=""
@@ -101,11 +125,6 @@ conn=$(head -1 /etc/vpnkit/torrent-server 2>/dev/null | tr -cd 'A-Za-z0-9._-')
 if [[ -n "$conn" ]]; then server="${conn#"$PROFILE_PREFIX"-}"
 elif [[ -r "$QBT_CONF" ]]; then server=$(vpnkit_server_tag "$QBT_CONF"); fi
 
-tunnel_up=false
-if [[ "$route" == true && "$handshake" -gt 0 ]] && (( now - handshake < HANDSHAKE_MAX_AGE )); then
-  tunnel_up=true
-fi
-
 # --- verify running qBittorrent processes against the namespace -------------
 # Kernel ground truth: /var/run/netns/<ns> is a bind mount of the namespace, so
 # stat gives the namespace inode, and /proc/<pid>/ns/net gives the process's.
@@ -128,8 +147,9 @@ done
 # --- other torrent apps: only qBittorrent is routed into the namespace --------
 other_clients=$(vpnkit_outside_clients "$NS_INODE" | paste -sd, -)
 
-# --- the namespace's actual exit IP (cached, this is the real proof) --------
-exit_ip=$(ns_exit_ip "$NS" "$IPCACHE" "$tunnel_up" "$conn")
+# --- is the tunnel up, and its actual exit IP (cached, the real proof) --------
+read -r tunnel_up exit_ip < <(tunnel_state "$NS" "$route" "$handshake" "$IPCACHE" "$conn")
+[[ "$tunnel_up" == true ]] || { tunnel_up=false; exit_ip=""; }
 
 # --- the desktop user's programs, read once ------------------------------------
 # The Firefox and Chrome checks below both look at every process of the
@@ -159,8 +179,8 @@ firefox_json() {
   conn=$(head -1 "$FF_SERVER_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9._-')
   if [[ -n "$conn" ]]; then server="${conn#"$PROFILE_PREFIX"-}"
   elif [[ -r "$FF_CONF" ]]; then server=$(vpnkit_server_tag "$FF_CONF"); fi
-  if [[ "$route" == true && "$hs" -gt 0 ]] && (( now - hs < HANDSHAKE_MAX_AGE )); then up=true; fi
-  addr=$(ns_exit_ip "$FF_NS" "$FF_IPCACHE" "$up" "$conn")
+  read -r up addr < <(tunnel_state "$FF_NS" "$route" "$hs" "$FF_IPCACHE" "$conn")
+  [[ "$up" == true ]] || { up=false; addr=""; }
   scan=""
   [[ "$configured" == true ]] && scan=$(vpnkit_ff_pids "$ino" "$TARGET_USER" both)
   jq -Rsc --argjson configured "$configured" --argjson exists "$exists" --argjson route "$route" \

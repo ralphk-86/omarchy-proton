@@ -1,10 +1,24 @@
 # Changelog
 
-## 0.5.1 (2026-11-13)
+## 0.5.1 (2026-11-30)
 
-Two fixes from the marketplace review of 0.5.0. No new features, no change to what the VPN,
-the kill switch or the tunnels do.
+Two fixes from the marketplace review of 0.5.0, and one for dual-boot machines. No new
+features, no change to what the VPN, the kill switch or the tunnels do.
 
+- **A clock moved forward no longer makes a working tunnel look down.** WireGuard stamps each
+  handshake with the wall clock. On a dual-boot machine whose hardware clock holds local time,
+  the system starts hours off and time sync corrects it a minute later; a handshake made
+  before that then looked hours old, and the torrent tunnel (and the Firefox tunnel) showed as
+  down, with a "Torrent tunnel down" alert, until its next handshake two minutes later. Nothing
+  leaked: the tunnel worked throughout. A handshake cannot be older than the running system,
+  so one that seems to be proves the clock moved since: it is then at most as old as the
+  uptime, and when that is longer than the limit, traffic through the tunnel decides (the exit
+  address fetched inside the namespace; WireGuard carries nothing on keys older than three
+  minutes). A tunnel that carries nothing is still down, however the clock moved. The leak
+  check judges the handshake the same way; for the desktop tunnel, whose lookup does not
+  prove the tunnel carried it, the check is reported as skipped. The exit-address caches of
+  `vpn-status` and `qbt-netns-status` also no longer trust an entry dated in the future (a
+  clock moved back).
 - **Importing a config can no longer read more than intended or hang.** `vpnkit-sync` (root,
   through sudo) checked a config's size and then copied the file from your drop folder, which
   you own, so the file could change between the two: a file that grew after the check was
@@ -20,8 +34,12 @@ the kill switch or the tunnels do.
   the file dialog), the whole group is stopped, TERM and then KILL, and the panel shows the
   failure instead of waiting forever. A second timer per command stops it a few seconds later
   if even that has not. `tests/check.sh` fails on a panel command without both.
-- VM suite: 1163 passed, 1 failed (a wrong test expectation: a FIFO is never listed, like a symlink; corrected, re-run pending). New VM tests: a FIFO, an oversized file and a file that keeps
-  growing in the drop folder are skipped without failing or stalling the import; the upgrade
+- VM suite: 1171 passed, 1 failed. The failure: real Firefox, started for the first time in the
+  VM, did not request its first page within 60 seconds; the same Firefox ran inside its
+  namespace, passed the leak check, and its next page left through the Firefox server. That
+  path is not touched by this release. New VM tests: a FIFO, an oversized file and a file that
+  keeps growing in the drop folder are skipped without failing or stalling the import; a clock
+  moved 6 hours forward leaves a working torrent tunnel up and a cut-off one down; the upgrade
   test now also starts from v0.5.0.
 
 ## 0.5.0 (2026-11-11)

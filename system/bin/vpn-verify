@@ -115,16 +115,21 @@ fi
 # --- 4. handshake is recent -------------------------------------------------
 echo
 echo "4. WireGuard handshake"
-# Make sure there is traffic to handshake over before judging it.
-ns_get 8 -4 "$IP_LOOKUP_URL" >/dev/null
+# Make sure there is traffic to handshake over before judging it. Whether it
+# got through decides when the clock was moved since the last handshake
+# (vpnkit_handshake_age): the namespace has no way out but the tunnel, and
+# WireGuard carries nothing on keys older than three minutes.
+HSIP=$(ns_get 8 -4 "$IP_LOOKUP_URL")
 HS=$(nsx wg show "$WG_IF" latest-handshakes 2>/dev/null | awk '{print $2}' | head -1)
-if [[ -n "${HS:-}" && "$HS" -gt 0 ]]; then
-  AGE=$(( $(date +%s) - HS ))
-  if (( AGE < HANDSHAKE_MAX_AGE )); then ok "last handshake ${AGE}s ago"
-  else no "last handshake ${AGE}s ago - stale (threshold ${HANDSHAKE_MAX_AGE}s)"; fi
-else
-  no "no handshake recorded - the peer is not responding"
-fi
+read -r HSSTATE AGE <<<"$(vpnkit_handshake_age "${HS:-0}")"
+case "$HSSTATE" in
+  fresh) ok "last handshake within the last ${AGE}s" ;;
+  stale) no "last handshake ${AGE}s ago - stale (threshold ${HANDSHAKE_MAX_AGE}s)" ;;
+  skewed)
+    if [[ -n "$HSIP" ]]; then ok "the clock was moved forward since the last handshake, so its age is unknown; traffic gets through the tunnel, so the peer answers"
+    else no "the clock was moved forward since the last handshake, and no traffic gets through the tunnel - the peer is not responding"; fi ;;
+  *) no "no handshake recorded - the peer is not responding" ;;
+esac
 
 # --- 5. the exit IP is NOT your real IP -------------------------------------
 echo
@@ -362,8 +367,12 @@ else
     # can sit behind several endpoints, so the endpoints alone prove nothing).
     FFIP=$(ff_get 8 "$IP_LOOKUP_URL")
     FFHS=$(ffx wg show "$FF_WG_IF" latest-handshakes 2>/dev/null | awk '{print $2}' | head -1)
-    if [[ -n "${FFHS:-}" && "$FFHS" -gt 0 ]] && (( $(date +%s) - FFHS < HANDSHAKE_MAX_AGE )); then
-      ok "the Firefox tunnel: last handshake $(( $(date +%s) - FFHS ))s ago"
+    read -r FFSTATE FFAGE <<<"$(vpnkit_handshake_age "${FFHS:-0}")"
+    if [[ "$FFSTATE" == fresh ]]; then
+      ok "the Firefox tunnel: last handshake within the last ${FFAGE}s"
+    elif [[ "$FFSTATE" == skewed && -n "$FFIP" ]]; then
+      # As in check 4: traffic through the tunnel proves a recent handshake.
+      ok "the Firefox tunnel: the clock was moved forward since its last handshake; traffic gets through it, so its server answers"
     else
       no "the Firefox tunnel has no recent handshake - its server is not answering"
     fi
@@ -524,10 +533,13 @@ if [[ -n "$ACTIVE" ]]; then
   # recent handshake proves the server is there.
   host_get 6 -4 "$IP_LOOKUP_URL" >/dev/null    # give it traffic to handshake over
   DHS=$($SUDO wg show "$ACTIVE" latest-handshakes 2>/dev/null | awk '{print $2}' | sort -n | tail -1)
-  if [[ -n "${DHS:-}" && "$DHS" -gt 0 ]]; then
-    DAGE=$(( $(date +%s) - DHS ))
-    if (( DAGE < HANDSHAKE_MAX_AGE )); then ok "desktop tunnel: last handshake ${DAGE}s ago"
-    else no "desktop tunnel: last handshake ${DAGE}s ago - the server is not answering (threshold ${HANDSHAKE_MAX_AGE}s)"; fi
+  # A clock moved since the handshake leaves its age unknown (vpnkit_handshake_age).
+  # Unlike in a namespace, a lookup that got through does not prove the tunnel
+  # carried it here, so that is reported as not checked, not as a pass.
+  read -r DSTATE DAGE <<<"$(vpnkit_handshake_age "${DHS:-0}")"
+  if [[ "$DSTATE" == fresh ]]; then ok "desktop tunnel: last handshake within the last ${DAGE}s"
+  elif [[ "$DSTATE" == stale ]]; then no "desktop tunnel: last handshake ${DAGE}s ago - the server is not answering (threshold ${HANDSHAKE_MAX_AGE}s)"
+  elif [[ "$DSTATE" == skewed ]]; then meh "desktop tunnel: the clock was moved forward since the last handshake, so its age is unknown; run the check again in three minutes"
   else
     no "desktop tunnel: no handshake recorded - the server is not answering, or this config's key was revoked"
   fi

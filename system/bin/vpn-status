@@ -73,11 +73,14 @@ STATE="${ACTIVE:-off}:$BLOCKED"
 printf '%s' "$STATE" > "$CACHE.state"
 
 cache_age() { echo $(( $(date +%s) - $(stat -c %Y "$CACHE" 2>/dev/null || echo 0) )); }
+# Fresh: younger than IP_CACHE_TTL, and not dated in the future (the clock was
+# moved back since it was written, so its age is unknown).
+cache_fresh() { local a; a=$(cache_age); (( a >= 0 && a < IP_CACHE_TTL )); }
 
 EXT_IP="unknown"
 if [[ "$BLOCKED" == true ]]; then
   EXT_IP="blocked"
-elif (( FORCE == 0 )) && [[ -r "$CACHE" ]] && (( $(cache_age) < IP_CACHE_TTL )); then
+elif (( FORCE == 0 )) && [[ -r "$CACHE" ]] && cache_fresh; then
   read -r EXT_IP < "$CACHE"
 else
   # A failed lookup means "unknown": never serve an address from before.

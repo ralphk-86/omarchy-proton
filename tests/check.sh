@@ -101,6 +101,21 @@ is_out "many=[/opt/first]" "the first non-empty Exec= is the one, in an entry wi
 is_out "end" "the caller runs on"
 chmod 600 "$work/apps/locked.desktop"; rm -rf "$work"
 
+echo "5c. A handshake's age, also when the clock was moved forward after it"
+# vpnkit_handshake_age <handshake> <now> <uptime>; HANDSHAKE_MAX_AGE is 240.
+# The settings folder points nowhere, so the machine's own vpnkit.conf is not read.
+ha() { VPNKIT_ETC=/nonexistent bash -c '. system/lib/common.sh; vpnkit_handshake_age "$@"' _ "$@" 2>&1; }
+is_ha() { local got; got=$(ha "${@:2}"); [[ "$got" == "$1" ]] && ok "$1: ${*:5}" || bad "expected '$1', got '$got': ${*:5}"; }
+N=1800000000
+is_ha "fresh 100"    $((N-100))   $N 5000  "a handshake 100 s ago"
+is_ha "stale 1000"   $((N-1000))  $N 5000  "a handshake 1000 s ago"
+is_ha "none 0"       0            $N 5000  "no handshake"
+is_ha "none 0"       "x1"         $N 5000  "a handshake that is not a number"
+is_ha "fresh 180"    $((N-21600)) $N 180   "the clock moved 6 h forward 3 min after boot: at most 180 s old"
+is_ha "skewed 600"   $((N-21600)) $N 600   "the clock moved 6 h forward, up 10 min: age unknown"
+is_ha "stale 21600"  $((N-21600)) $N "?"   "no uptime to compare with: the clock is believed (fail closed)"
+is_ha "stale 21600"  $((N-21600)) $N 90000 "6 h old on a system up for a day: really stale"
+
 echo "6. No key material or personal data in the repo"
 if git grep -nE '(PrivateKey *= *|private-key=)[A-Za-z0-9+/]{43}=' -- . ':!examples' ':!tests' >/dev/null 2>&1; then
   bad "a private key is committed"; else ok "no private keys"; fi
