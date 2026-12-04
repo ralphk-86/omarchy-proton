@@ -424,13 +424,15 @@ rm -f "$DROP/notes.conf" "$DROP/evil.conf"
 # is capped (64 KiB) and time-limited, and its size is checked on root's copy.
 as_user mkfifo "$DROP/fifo.conf"
 head -c 70000 /dev/zero | tr '\0' 'a' > "$DROP/big.conf"; chown $U:$U "$DROP/big.conf"
-as_user bash -c 'while :; do head -c 4096 /dev/zero; sleep 0.01; done > "$1"' _ "$DROP/growing.conf" &
+# It ends by itself and holds none of the suite's output: killing $! stops only
+# the shell around runuser, and a leftover writer kept `vm.sh test` waiting.
+as_user timeout 90 bash -c 'while :; do head -c 4096 /dev/zero; sleep 0.01; done > "$1"' _ "$DROP/growing.conf" </dev/null >/dev/null 2>&1 &
 GROWER=$!
 sleep 1
 t0=$SECONDS
 OUT=$(as_user timeout 60 sudo -n /usr/local/bin/vpnkit-sync sync); rc=$?
 t1=$SECONDS
-kill "$GROWER" 2>/dev/null; wait "$GROWER" 2>/dev/null
+pkill -f 'growing\.conf'; wait "$GROWER" 2>/dev/null
 is "a FIFO, an oversized and a growing file do not fail the import" "$rc" "0"
 yes "and do not stall it (under 20 s)" test $((t1 - t0)) -lt 20
 is "the oversized and growing files are reported, not imported" "$(jq -r '[.skipped[].file] | sort | join(",")' <<<"$OUT")" "big.conf,growing.conf"
@@ -1160,6 +1162,60 @@ no "the kill switch table is gone" nft list table inet vpnkit_kill
 nmcli connection up proton-ca-1 >/dev/null 2>&1; sleep 2
 is "a VPN started with plain nmcli is armed by the hook" "$(status .killswitch)" "true"
 as_user /usr/local/bin/vpn-toggle off >/dev/null 2>&1
+
+# ---------------------------------------------------------------------------
+section "4a. Root operations: one at a time, ended by root, reported until then"
+# A helper that outlives its caller: nmcli is slow for one call, and the
+# caller's timeout(1) around sudo ends in KILL, which sudo cannot pass on, so
+# `vpnkit-sync remove` runs on after its caller is gone.
+[[ ! -e /usr/local/bin/nmcli ]] || bad "unexpected /usr/local/bin/nmcli"
+cat > /usr/local/bin/nmcli <<'EOS'
+#!/usr/bin/bash
+if rm /tmp/suite-stall 2>/dev/null; then sleep 25; fi
+exec /usr/bin/nmcli "$@"
+EOS
+chmod 755 /usr/local/bin/nmcli
+is "nothing is running" "$(status .root_busy)" "false"
+touch /tmp/suite-stall
+t0=$SECONDS
+as_user timeout -s KILL 3 sudo -n /usr/local/bin/vpnkit-sync remove proton-zz-9 >/dev/null 2>&1; rc=$?
+yes "the caller is killed at its own timeout" test "$rc" -ne 0 -a $((SECONDS - t0)) -lt 12
+yes "the helper survives it" pgrep -f '^/usr/bin/bash /usr/local/bin/vpnkit-sync remove proton-zz-9'
+is "and the status says so" "$(status .root_busy)" "true"
+as_user sudo -n /usr/local/bin/vpnkit-sync sync >/dev/null 2>&1; rc=$?
+is "a second operation on the servers is refused" "$rc" "75"
+yes "arming the kill switch is not held up by it" timeout 10 /usr/local/bin/vpnkit-killswitch on proton-se-2
+/usr/local/bin/vpnkit-killswitch off >/dev/null
+no "the user cannot take or hold a lock" as_user flock -n /run/vpnkit/servers.lock true
+for _ in $(seq 40); do [[ "$(status .root_busy)" == false ]] && break; sleep 1; done
+is "once it has ended, nothing is running" "$(status .root_busy)" "false"
+yes "and the next operation runs" as_user sudo -n /usr/local/bin/vpnkit-sync sync
+rm -f /usr/local/bin/nmcli /tmp/suite-stall
+
+# A late "off" must not remove a kill switch armed after it: they take turns.
+/usr/local/bin/vpnkit-killswitch on proton-se-2 >/dev/null
+flock /run/vpnkit/firewall.lock sleep 8 & HOLD=$!
+sleep 1
+as_user timeout 3 sudo -n /usr/local/bin/vpnkit-killswitch off >/dev/null 2>&1
+yes "an operation holding the firewall lock keeps 'off' waiting" nft list table inet vpnkit_kill
+wait "$HOLD"; sleep 2
+yes "and an 'off' its caller gave up on while waiting never runs" nft list table inet vpnkit_kill
+yes "vpn-toggle off afterwards" as_user /usr/local/bin/vpn-toggle off
+
+# Root's own deadline ends a helper and what it runs, also a child that
+# ignores TERM, once the caller's TERM has reached it through sudo.
+cat > /usr/local/bin/nmcli <<'EOS'
+#!/usr/bin/bash
+if rm /tmp/suite-stall 2>/dev/null; then trap '' TERM HUP INT; echo $$ > /tmp/suite-stall-pid; sleep 60; fi
+exec /usr/bin/nmcli "$@"
+EOS
+chmod 755 /usr/local/bin/nmcli
+touch /tmp/suite-stall
+as_user timeout --kill-after=2 3 sudo -n /usr/local/bin/vpnkit-sync remove proton-zz-9 >/dev/null 2>&1
+sleep 10
+no "a child that ignores TERM is killed with its helper" kill -0 "$(cat /tmp/suite-stall-pid)"
+is "and nothing is left running" "$(status .root_busy)" "false"
+rm -f /usr/local/bin/nmcli /tmp/suite-stall /tmp/suite-stall-pid
 
 # ---------------------------------------------------------------------------
 section "4b. Chrome direct: rules"

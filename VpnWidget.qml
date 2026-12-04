@@ -18,7 +18,7 @@ Panel {
   moduleName: "io.github.ralphk-86.omarchy-proton"
 
   // Must match VERSION and manifest.json (tests/check.sh verifies it).
-  readonly property string kitVersion: "0.5.1"
+  readonly property string kitVersion: "0.5.2"
 
   readonly property string statusCmd: "/usr/local/bin/vpn-status"
   readonly property string toggleCmd: "/usr/local/bin/vpn-toggle"
@@ -30,6 +30,9 @@ Panel {
   // seconds later), so whatever it started ends with it; sudo hands the TERM
   // on to the root helper it runs. A Deadline timer on each Process is the
   // backstop: it stops the process a few seconds after its deadline.
+  // Neither can promise that a root helper has ended: that is root's part
+  // (one at a time under its own deadline, vpnkit_serialize in common.sh),
+  // and `rootBusy` is what it reports.
   readonly property int statusSecs: 60
   readonly property int switchSecs: 120
   readonly property int syncSecs: 120
@@ -104,6 +107,9 @@ Panel {
   property bool killswitch: false
   property string wanted: ""
   property bool blocked: false
+  // A root operation has not finished, whoever started it (also a panel that
+  // has since been unloaded).
+  property bool rootBusy: false
   property bool qbtKnown: false
   property bool qbtConfigured: true
   property bool qbtNs: false
@@ -376,6 +382,7 @@ Panel {
     killswitch = j.killswitch === true
     wanted = String(j.wanted || "")
     blocked = j.blocked === true
+    rootBusy = j.root_busy === true
     qbtKnown = j.qbt_known === true
     qbtConfigured = j.qbt_configured !== false
     qbtNs = j.qbt_ns === true
@@ -453,9 +460,19 @@ Panel {
     if (cursorIndex >= rowCount) cursorIndex = rowCount - 1
   }
 
+  // Asked by every action that changes something; says why nothing happens.
+  function waitingForRoot() {
+    if (!rootBusy) return false
+    message = ""
+    lastError = "The previous operation is still running. Try again in a moment."
+    refresh(false)
+    return true
+  }
+
   function switchTo(name) {
     if (busy || !installed) return
     if (demo) return
+    if (waitingForRoot()) return
     // Nothing to do only when the requested state is fully in place already.
     if (name === "off" ? (!desktopVpn && !killswitch) : (desktopVpn && conn === name && killswitch)) return
     if (name !== "off" && name === qbtConn) {
@@ -484,6 +501,7 @@ Panel {
   function sync() {
     if (syncing || !installed) return
     if (demo) return
+    if (waitingForRoot()) return
     lastError = ""
     message = ""
     syncProcess.command = bounded(syncSecs, ["sudo", "-n", syncCmd, "sync"])
@@ -493,6 +511,11 @@ Panel {
   function applySync(exitCode, output) {
     var j = null
     try { j = JSON.parse(String(output || "").trim()) } catch (e) {}
+    if (exitCode === 75) {
+      lastError = "The previous operation is still running. Try again in a moment."
+      refresh(true)
+      return
+    }
     if (exitCode !== 0 || !j) {
       lastError = "Could not read the folder. Run setup again from this panel."
       refresh(true)
@@ -522,6 +545,7 @@ Panel {
   // Choose which server carries the torrent tunnel.
   function chooseTorrent(name) {
     if (demo || switchingTorrent || !installed || name === qbtConn) return
+    if (waitingForRoot()) return
     if (inRegularUse(name)) {
       lastError = prettyName(name) + " carries your regular traffic. One config cannot be used twice at the same time."
       return
@@ -546,6 +570,7 @@ Panel {
   function setDirect(on) {
     if (demo || switchingDirect || !installed) return
     if ((on === true) === directEnabled) return
+    if (waitingForRoot()) return
     lastError = ""
     message = ""
     pendingDirect = on ? "on" : "off"
@@ -557,6 +582,7 @@ Panel {
   function setSsh(on) {
     if (demo || switchingSsh || !installed) return
     if ((on === true) === sshEnabled) return
+    if (waitingForRoot()) return
     lastError = ""
     message = ""
     pendingSsh = on ? "on" : "off"
@@ -568,6 +594,7 @@ Panel {
   function requestRemove(name) {
     if (removeProcess.running) return
     if (demo) return
+    if (waitingForRoot()) return
     if (armedRemove !== name) {
       armedRemove = name
       disarmTimer.restart()
@@ -584,6 +611,7 @@ Panel {
   // folder and imported (vpn-import), exactly like Refresh.
   function pickFiles() {
     if (demo || syncing || !installed) return
+    if (waitingForRoot()) return
     lastError = ""
     message = ""
     pickProcess.command = bounded(pickSecs, ["bash", "-c", "files=$(" + pickCmd + ") || exit 3; mapfile -t f <<<\"$files\"; exec " + importCmd + " \"${f[@]}\""])

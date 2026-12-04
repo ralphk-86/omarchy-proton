@@ -273,6 +273,9 @@ ssh_json() {
 ssh=$(ssh_json) || ssh='{"enabled":null}'
 direct=$(jq -c --argjson ssh "$ssh" '. + {ssh: $ssh}' <<<"$direct") || direct='{"enabled":null}'
 
-printf '{"exists":%s,"route":%s,"tunnel_up":%s,"last_handshake":%s,"endpoint":"%s","server":"%s","exit_ip":"%s","qbt_running":%s,"qbt_protected":%s,"qbt_unprotected":%s,"qbt_pids":"%s","killswitch":%s,"wanted":"%s","configured":%s,"conn":"%s","other_clients":"%s","firefox":%s,"direct":%s}\n' \
-  "$exists" "$route" "$tunnel_up" "$handshake" "$endpoint" "$server" "$exit_ip" \
+# A root helper that changes something has not finished (vpnkit_serialize).
+op_running=$(if vpnkit_op_running; then echo true; else echo false; fi)
+
+printf '{"op_running":%s,"exists":%s,"route":%s,"tunnel_up":%s,"last_handshake":%s,"endpoint":"%s","server":"%s","exit_ip":"%s","qbt_running":%s,"qbt_protected":%s,"qbt_unprotected":%s,"qbt_pids":"%s","killswitch":%s,"wanted":"%s","configured":%s,"conn":"%s","other_clients":"%s","firefox":%s,"direct":%s}\n' \
+  "$op_running" "$exists" "$route" "$tunnel_up" "$handshake" "$endpoint" "$server" "$exit_ip" \
   "$qbt_running" "$qbt_protected" "$qbt_unprotected" "$qbt_pids" "$killswitch" "$wanted" "$configured" "$conn" "$other_clients" "$firefox" "$direct"

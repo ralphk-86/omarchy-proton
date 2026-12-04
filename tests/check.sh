@@ -77,6 +77,14 @@ grep -q '^dns-priority=-50$' <<<"$out"       && ok "DNS exclusive to the tunnel"
 grep -q '^private-key=\[hidden\]$' <<<"$out" && ok "--print hides the key" || bad "--print shows the key"
 rm -rf "$work"
 
+echo "5a. Root helpers that change something run one at a time (tests/lock.sh)"
+for h in vpnkit-sync vpnkit-killswitch vpnkit-direct; do
+  grep -qE 'vpnkit_serialize (servers|firewall) [0-9]+ [0-9]+ "\$0" "\$@"' "system/bin/$h" || bad "$h does not run under vpnkit_serialize"
+done
+if [[ $EUID -eq 0 ]]; then echo "  [SKIP] tests/lock.sh runs as you, not as root"
+elif out=$(timeout 90 tests/lock.sh 2>&1); then ok "lock and deadline"
+else bad "tests/lock.sh"; grep FAIL <<<"$out" | sed 's/^/       /'; fi
+
 echo "5b. Launcher helpers never stop a script that runs under set -e"
 # install.sh and vpn-direct run under set -euo pipefail, after the system part
 # is done: a launcher cache that cannot be written, or an entry that cannot be

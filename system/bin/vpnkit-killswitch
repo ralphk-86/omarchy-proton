@@ -42,6 +42,13 @@ WANTED="$STATE_DIR/wanted"
 
 csv() { local out="" x; for x in "$@"; do out+="${out:+, }$x"; done; printf '%s' "$out"; }
 
+# Arming and removing run one at a time, so a late "off" can never remove a
+# kill switch armed after it. The wait is longer than any holder's deadline:
+# arming is not given up because Chrome or SSH direct is being switched.
+case "${1:-}" in
+  on|off) vpnkit_serialize firewall 60 30 "$0" "$@" ;;
+esac
+
 case "${1:-}" in
   on)
     profile="${2:-}"

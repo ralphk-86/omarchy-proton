@@ -43,7 +43,11 @@ set -uo pipefail
 
 [[ $EUID -eq 0 ]] || { echo "vpnkit-sync: must run as root" >&2; exit 2; }
 
-as_user() { runuser -u "$TARGET_USER" -- "$@"; }
+# One run at a time, ended by root after 100 s (the panel waits 120).
+vpnkit_serialize servers 5 100 "$0" "$@"
+
+# 9>&-: what runs as you never holds the lock.
+as_user() { runuser -u "$TARGET_USER" -- "$@" 9>&-; }
 
 IMPORTED=(); SKIPPED=(); TORRENT=""; FIREFOX=""; NOTE=""
 skip() { SKIPPED+=("$(jq -cn --arg f "$1" --arg r "$2" '{file:$f, reason:$r}')"); }
@@ -268,7 +272,7 @@ ff_launcher() {
   [[ -n "$TARGET_USER" && "$TARGET_USER" != root && -n "${TARGET_HOME:-}" && -d "$TARGET_HOME" ]] || return 0
   # The time limit is root's, outside runuser: the user cannot stop it.
   timeout 30 runuser -u "$TARGET_USER" -- env -i HOME="$TARGET_HOME" PATH="$PATH" \
-    /usr/local/bin/vpn-firefox-launcher >/dev/null 2>&1 \
+    /usr/local/bin/vpn-firefox-launcher >/dev/null 2>&1 9>&- \
     || echo "vpnkit-sync: could not update the Firefox launcher entry (run vpn-firefox-launcher)" >&2
   return 0
 }

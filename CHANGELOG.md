@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.2 (2026-12-04)
+
+One fix from the marketplace review of 0.5.1. No new features, no change to what the VPN, the
+kill switch or the tunnels do.
+
+- **A root operation that outlives its caller can no longer be overtaken by the next one.**
+  The panel's time limit runs as you, around `sudo`: it cannot make sure a root helper has
+  ended, and the panel then accepted the next action. At worst, a late "kill switch off" could
+  have removed a kill switch armed after it. Now root does that part. `vpnkit-sync`, and
+  `vpnkit-killswitch` and `vpnkit-direct` when they change something, run one at a time (one
+  lock for servers, one for the firewall) under a time limit of their own, and hold the lock
+  until the last of their processes has ended. A second one waits its turn or is refused. The
+  status reports an unfinished operation, so the panel, also one just reloaded, says so instead
+  of starting another.
+- `vpn-toggle off` now fails, and says so, when the kill switch could not be removed.
+- VM suite: 1186 passed, 0 failed, with new tests for a helper that outlives its caller, a
+  late "off", and a child that ignores TERM; upgrades from the earlier releases included.
+
 ## 0.5.1 (2026-11-30)
 
 Two fixes from the marketplace review of 0.5.0, and one for dual-boot machines. No new

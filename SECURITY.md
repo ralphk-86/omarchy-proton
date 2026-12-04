@@ -43,6 +43,15 @@ direct and SSH direct are deliberate exceptions, described below.
 None of them takes a path from the caller. Files in the drop folder are read with the desktop
 user's permissions, not root's. The helpers are installed root-owned in `/usr/local/bin`.
 
+**One at a time, ended by root.** The panel's time limits run as you and cannot make sure a
+root helper has ended. `vpnkit-sync` (every use) holds one lock, and `vpnkit-killswitch on`
+and `off` and `vpnkit-direct` (not `status`) hold another, in `/run/vpnkit` (lock files only
+root can open). Each runs under a time limit root enforces (`vpnkit-sync` 100 s,
+`vpnkit-direct` 50 s, the kill switch 30 s) on its whole process group (TERM, then KILL, also for a child that ignores TERM), and the lock is held
+until the last process of the operation has ended; what runs as you from there does not get
+it. A second operation waits (the kill switch up to 60 s, the others 5 s) or exits 75.
+`qbt-netns-status` reports whether one is unfinished.
+
 **The environment is not trusted either.** With `env_reset`, sudo replaces the caller's `PATH`
 only when sudoers sets `secure_path`; without it (an older or edited `/etc/sudoers`) the
 caller's `PATH` reaches root. So every script that runs as root, the eight above and

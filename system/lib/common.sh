@@ -100,6 +100,50 @@ TARGET_HOME=$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6) || true
 VPNKIT_VERSION=$(cat /usr/local/lib/vpnkit/VERSION 2>/dev/null || echo unknown)
 
 # ------------------------------------------------------------- helpers ------
+# The root helpers that change something run one at a time, under a deadline
+# of their own. The caller's timeout cannot promise either: it is not root's,
+# and killing sudo leaves the helper running. Two locks: "servers"
+# (vpnkit-sync) and "firewall" (vpnkit-killswitch on and off, vpnkit-direct),
+# so a long import never delays arming the kill switch. The folder and the
+# lock files are root's alone, so nobody else can hold a lock.
+# One expression, not a conditional assignment (see CONTRIBUTING.md).
+VPNKIT_LOCK_DIR=$(if [[ $EUID -eq 0 ]]; then echo /run/vpnkit; else echo "${VPNKIT_LOCK_DIR:-/run/vpnkit}"; fi)
+
+# vpnkit_serialize <lock> <seconds to wait> <deadline> <command line of the caller>
+# Returns when the caller holds the lock under its deadline. The first call
+# takes the lock on fd 9 and starts the command line again under timeout(1),
+# which ends its whole process group when time is up. Every process of the
+# operation inherits fd 9, so the lock is held until the last of them has
+# ended, whatever happened to the caller. A helper called by one that already
+# holds the same lock just runs. Exits 75 when the lock stays taken.
+#
+# Told to stop, the helper first waits for what it is running (bash runs a
+# trap only then). Ending at once would end timeout(1) too, and nothing would
+# be left to KILL a child that ignores TERM.
+vpnkit_serialize() {
+  local lock="$VPNKIT_LOCK_DIR/$1.lock" wait="$2" secs="$3"
+  shift 3
+  if [[ "$(readlink "/proc/$BASHPID/fd/9" 2>/dev/null)" == "$lock" ]] && flock -n 9; then
+    trap 'exit 143' TERM HUP INT
+    return 0
+  fi
+  [[ -d "$VPNKIT_LOCK_DIR" ]] || install -d -m 755 "$VPNKIT_LOCK_DIR"
+  ( umask 077; : >> "$lock" )
+  exec 9>> "$lock"
+  flock -w "$wait" 9 || { echo "vpnkit: the previous operation is still running; try again in a moment" >&2; exit 75; }
+  exec timeout --kill-after=5 "$secs" "$@"
+}
+
+# Is one of those operations still running? For the status helper.
+vpnkit_op_running() {
+  local lock
+  for lock in "$VPNKIT_LOCK_DIR"/*.lock; do
+    [[ -e "$lock" ]] || continue
+    flock -n -s "$lock" true 2>/dev/null || return 0
+  done
+  return 1
+}
+
 # First desktop VPN interface currently present (named <prefix>-...), or empty.
 vpnkit_find_vpn_iface() {
   for _i in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1); do

@@ -52,6 +52,10 @@ case "$#:${1:-}:${2:-}" in
   *) usage ;;
 esac
 
+# Changes run one at a time with the kill switch's (it is re-armed from here,
+# under the same lock), and are ended by root after 50 s (the panel waits 60).
+[[ "$1" == status ]] || vpnkit_serialize firewall 5 50 "$0" "$@"
+
 # The kill switch reads the state file when it is armed: arm it again, for the
 # same server, so it gains or loses the line for the mark.
 rearm_killswitch() {

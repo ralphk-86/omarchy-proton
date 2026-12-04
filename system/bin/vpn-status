@@ -140,6 +140,7 @@ STATUS=$(jq -cn \
     killswitch:      ($ns.killswitch == true),
     wanted:          ($ns.wanted // ""),
     blocked:         $blocked,
+    root_busy:       ($ns.op_running == true),
     version:         $version,
     folder:          $folder,
     inbox:           $inbox,

@@ -107,7 +107,11 @@ case "${1:-toggle}" in
   off|down|disconnect)
     disconnect_all
     # Only this command ever removes the kill switch.
-    sudo -n /usr/local/bin/vpnkit-killswitch off >/dev/null 2>&1 || true
+    if ! sudo -n /usr/local/bin/vpnkit-killswitch off >/dev/null 2>&1; then
+      echo "The kill switch is still on: it could not be removed. Try again, or run vpn-rescue."
+      /usr/local/bin/vpn-status --refresh >/dev/null 2>&1
+      exit 1
+    fi
     sleep 1
     /usr/local/bin/vpn-status --refresh
     ;;
