@@ -163,6 +163,17 @@ unbounded=$(grep -nE '^[[:space:]]*[a-zA-Z]+Process\.command = ' VpnWidget.qml |
 [[ -z "$unbounded" ]] && ok "every Process command goes through bounded()" || bad "Process command without a deadline: $unbounded"
 deadlines=$(grep -cE '^  Deadline \{ process: [a-zA-Z]+Process;' VpnWidget.qml)
 [[ "$deadlines" -eq "$procs" ]] && ok "every Process ($procs) has a Deadline backstop" || bad "$procs Process blocks but $deadlines Deadline backstops"
+# The panel starts no change until root has confirmed the last one ended: the
+# busy flag starts set, and every Process but the two read-only ones counts
+# as a change (`changing`) and marks its end (changeEnded).
+grep -qE '^  property bool rootBusy: true$' VpnWidget.qml && ok "rootBusy starts set" || bad "rootBusy must start true"
+changing=$(sed -n '/readonly property bool changing:/,/^$/p' VpnWidget.qml)
+unmarked=""
+for p in $(awk '/^  Process \{$/ { getline; print $2 }' VpnWidget.qml | grep -vxE 'statusProcess|verifyProcess'); do
+  awk -v id="$p" '$0 == "    id: " id { on = 1 } on && /^  }$/ { exit } on && /changeEnded\(\)/ { f = 1 } END { exit !f }' VpnWidget.qml \
+    && grep -q "$p.running" <<<"$changing" || unmarked+=" $p"
+done
+[[ -z "$unmarked" ]] && ok "every change is in 'changing' and marks its end" || bad "not counted as a change:$unmarked"
 
 echo "8. Omarchy plugin manifest"
 # The marketplace refuses a commit whose description is longer than 500 characters.

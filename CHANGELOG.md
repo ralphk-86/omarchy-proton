@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.5.3 (2026-12-13)
+
+Two fixes from the marketplace review of 0.5.2. No new features, no change to what the VPN, the
+kill switch or the tunnels do.
+
+- **Work a root operation hands to systemd now counts as part of it.** Switching the torrent
+  or Firefox server, turning the Firefox tunnel off and switching Chrome or SSH direct start,
+  stop or restart a systemd unit. That job runs in systemd, not in the helper's process group,
+  so it could outlast the helper's own time limit and the lock it released: the next change was
+  then accepted while the tunnel was still being rebuilt. Now, while one of the kit's units
+  (`qbt-netns`, `ff-netns`, `vpnkit-direct`, `vpnkitdirect.slice`) has a job queued or running,
+  or is starting or stopping, the next operation of the same lock waits and is refused (exit
+  75) just as if the helper were still running, and the status reports an unfinished
+  operation. When systemd cannot be asked, that counts as unfinished too. The units now have
+  start and stop timeouts of their own (60/30 s for the tunnels, 30/30 s for Chrome direct's),
+  so no such job runs forever. A tunnel that waits to retry after a failure is not counted:
+  nothing of it runs then, and turning it off or choosing another server stays possible.
+- **A status read that fails no longer reads as "nothing is running".** `vpn-status` reported
+  no unfinished operation when it could not ask root (refused, failed, garbage); now it reports
+  one unless root answered with a plain "no", and gives up on root after 30 s instead of
+  waiting. The panel starts out assuming an operation is running, and starts no change until a
+  status read that began after its last change ended has confirmed that none is: after loading
+  or reloading, after a change that failed or timed out, and while any other change it started
+  is still running. It says why: "still running", or that it could not confirm, with
+  `vpn-status` as the command that shows the state. Root still refuses a second operation
+  whatever the panel does.
+  With a system part older than 0.5.2, which does not report this, the panel starts no
+  change and says to update the system part first; "Update the system part" itself always works.
+- VM suite: 1252 passed, 1 failed. The failure, as in 0.5.1: real Firefox, started for the
+  first time in the VM, did not load its first page; this release does not touch that path,
+  and the host was heavily loaded. Every new test passed (a unit job that outlives its helper,
+  a failing, garbage or hung status read, unit timeouts, a tunnel waiting to retry, the upgrade
+  from v0.5.2). Two earlier runs on the same host ended at 1249 passed, 4 failed: the other
+  three failures were a stand-in or real Firefox not started within the test's 1 to 2 s. Those
+  two waits are now up to 10 s and passed in the final run.
+- Not covered by automated tests: the panel's QML on screen (its rules are checked statically by
+  `tests/check.sh`), the polkit prompt, suspend and resume, and real Proton servers.
+
 ## 0.5.2 (2026-12-04)
 
 One fix from the marketplace review of 0.5.1. No new features, no change to what the VPN, the

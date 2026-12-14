@@ -110,7 +110,8 @@ VPNKIT_VERSION=$(cat /usr/local/lib/vpnkit/VERSION 2>/dev/null || echo unknown)
 VPNKIT_LOCK_DIR=$(if [[ $EUID -eq 0 ]]; then echo /run/vpnkit; else echo "${VPNKIT_LOCK_DIR:-/run/vpnkit}"; fi)
 
 # vpnkit_serialize <lock> <seconds to wait> <deadline> <command line of the caller>
-# Returns when the caller holds the lock under its deadline. The first call
+# Returns when the caller holds the lock under its deadline, and no unit job
+# of that lock's units is pending (vpnkit_units_settling). The first call
 # takes the lock on fd 9 and starts the command line again under timeout(1),
 # which ends its whole process group when time is up. Every process of the
 # operation inherits fd 9, so the lock is held until the last of them has
@@ -121,7 +122,8 @@ VPNKIT_LOCK_DIR=$(if [[ $EUID -eq 0 ]]; then echo /run/vpnkit; else echo "${VPNK
 # trap only then). Ending at once would end timeout(1) too, and nothing would
 # be left to KILL a child that ignores TERM.
 vpnkit_serialize() {
-  local lock="$VPNKIT_LOCK_DIR/$1.lock" wait="$2" secs="$3"
+  local lock="$VPNKIT_LOCK_DIR/$1.lock" wait="$2" secs="$3" give_up=$((SECONDS + $2)) units
+  units=$(vpnkit_lock_units "$1")
   shift 3
   if [[ "$(readlink "/proc/$BASHPID/fd/9" 2>/dev/null)" == "$lock" ]] && flock -n 9; then
     trap 'exit 143' TERM HUP INT
@@ -131,17 +133,53 @@ vpnkit_serialize() {
   ( umask 077; : >> "$lock" )
   exec 9>> "$lock"
   flock -w "$wait" 9 || { echo "vpnkit: the previous operation is still running; try again in a moment" >&2; exit 75; }
+  # A unit job started by an earlier operation runs in systemd, outside that
+  # operation's process group, and can outlast it and its lock: until it has
+  # ended it counts as part of that operation. The same wait, then 75.
+  # shellcheck disable=SC2086 # fixed unit names, one word each
+  while vpnkit_units_settling $units; do
+    (( SECONDS < give_up )) || { echo "vpnkit: the previous operation is still running in systemd (systemctl list-jobs); try again in a moment" >&2; exit 75; }
+    sleep 1
+  done
   exec timeout --kill-after=5 "$secs" "$@"
 }
 
-# Is one of those operations still running? For the status helper.
+# The units each lock's operations start and stop through systemctl.
+vpnkit_lock_units() {  # vpnkit_lock_units <lock>
+  case "$1" in
+    servers)  echo "qbt-netns.service ff-netns.service" ;;
+    firewall) echo "vpnkit-direct.service vpnkitdirect.slice" ;;
+  esac
+}
+
+# True while one of these units has a job queued or running, or is starting
+# or stopping, and also when systemd cannot be asked (fail closed). A service
+# waiting to be restarted after a failure (auto-restart) is not: nothing of
+# it runs then, and turning it off or choosing another server must stay
+# possible. Its next try is a job again.
+vpnkit_units_settling() {  # vpnkit_units_settling <unit...>
+  (( $# )) || return 1
+  local out
+  out=$(systemctl list-jobs --no-legend --plain -- "$@" 2>/dev/null) || return 0
+  awk '$1 ~ /^[0-9]+$/ { f = 1 } END { exit !f }' <<<"$out" && return 0
+  out=$(systemctl show -p ActiveState -p SubState -- "$@" 2>/dev/null) || return 0
+  [[ -n "$out" ]] || return 0
+  awk 'BEGIN { RS = "" }
+       !/ActiveState=/ { f = 1 }
+       /ActiveState=(activating|deactivating|reloading|refreshing)/ && !/SubState=auto-restart(\n|$)/ { f = 1 }
+       END { exit !f }' <<<"$out"
+}
+
+# Is one of those operations still running, or a unit job one of them
+# started? For the status helper.
 vpnkit_op_running() {
   local lock
   for lock in "$VPNKIT_LOCK_DIR"/*.lock; do
     [[ -e "$lock" ]] || continue
     flock -n -s "$lock" true 2>/dev/null || return 0
   done
-  return 1
+  # shellcheck disable=SC2046 # fixed unit names, one word each
+  vpnkit_units_settling $(vpnkit_lock_units servers) $(vpnkit_lock_units firewall)
 }
 
 # First desktop VPN interface currently present (named <prefix>-...), or empty.

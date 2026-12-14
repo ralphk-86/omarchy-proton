@@ -1,6 +1,8 @@
 # Earlier releases the VM suite upgrades from (section 7): one git tag per line,
 # each in turn. v0.4.0: commands without the marker line (checksums); v0.4.2: marked;
-# v0.5.0: the release 0.5.1 replaces.
+# v0.5.0: the release 0.5.1 replaces; v0.5.2: the one 0.5.3 replaces (units without
+# start and stop timeouts).
 v0.4.0
 v0.4.2
 v0.5.0
+v0.5.2

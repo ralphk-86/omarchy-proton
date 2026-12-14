@@ -644,6 +644,9 @@ yes "DNS inside uses the in-tunnel resolver" ip netns exec ffvpn getent hosts on
 yes "its own default-deny table is loaded inside" ip netns exec ffvpn nft list table inet ffguard
 is "its resolver files are in place, and nothing else" "$(ls -A /etc/netns/ffvpn | sort | paste -sd,)" "nsswitch.conf,resolv.conf"
 is "unit retries" "$(systemctl show -p Restart --value ff-netns.service)" "on-failure"
+for u in ff-netns qbt-netns vpnkit-direct; do
+  yes "every start and stop of $u.service has an end" bash -c "[[ \$(systemctl show -p TimeoutStartUSec --value $u.service) != infinity && \$(systemctl show -p TimeoutStopUSec --value $u.service) != infinity ]]"
+done
 is "the torrent tunnel is untouched" "$(ip netns exec qbtvpn curl -4 -s --max-time 4 $LOOKUP)" "10.2.0.3"
 is "the host still exits from the home address" "$(myip)" "$HOME_IP"
 ip -n ffvpn link set pff0 down
@@ -667,6 +670,9 @@ is "and leaves the torrent tunnel up" "$(ip netns exec qbtvpn curl -4 -s --max-t
 rm -f /etc/wireguard/vpnkit-firefox.conf
 no "without its config, the unit fails: no namespace, nothing to fall back to" systemctl start ff-netns.service
 no "(no Firefox namespace)" ip netns exec ffvpn true
+settling() { bash -c '. /usr/local/lib/vpnkit/common.sh; vpnkit_units_settling "$@"' _ "$@" && echo yes || echo no; }
+is "(it waits to retry)" "$(systemctl show -p SubState --value ff-netns.service)" "auto-restart"
+is "a tunnel waiting to retry is not an unfinished operation (it can be turned off)" "$(settling ff-netns.service)" "no"
 systemctl reset-failed ff-netns.service 2>/dev/null; systemctl stop ff-netns.service 2>/dev/null
 
 # Opting in: a config put in the drop folder's firefox/ becomes a server and is
@@ -804,8 +810,8 @@ ffkill() { local p; for p in $(ffpids); do pkill -P "$p" 2>/dev/null; kill "$p" 
 FFNSINO=$(stat -Lc %i /run/netns/ffvpn)
 HOSTINO=$(stat -Lc %i /proc/self/ns/net)
 as_user /usr/local/bin/firefox 600 </dev/null >/dev/null 2>&1 &
-sleep 2
-P=$(ffpids | head -1)
+# Up to 10 s for it to appear (a busy host can take more than the 2 s this was).
+for _ in $(seq 40); do P=$(ffpids | head -1); [[ -n "$P" ]] && break; sleep 0.25; done
 is "Firefox started through the wrapper is inside the namespace" "$(stat -Lc %i /proc/${P:-none}/ns/net 2>/dev/null)" "$FFNSINO"
 is "and runs as the desktop user, not root" "$(ps -o user= -p "${P:-1}" | tr -d ' ')" "$U"
 yes "and sees the namespace's resolver files" bash -c '. /usr/local/lib/vpnkit/common.sh; vpnkit_resolver_safe "/proc/$1/root/etc"' _ "${P:-none}"
@@ -859,8 +865,9 @@ ffkill
 install -m 755 /usr/bin/sleep /usr/lib/firefox/firefox
 # A Firefox already outside the namespace would be handed what a new one opens.
 as_user /usr/lib/firefox/firefox 600 </dev/null >/dev/null 2>&1 &
-sleep 1
-P=$(ffpids | head -1)
+# Up to 10 s: on a busy host one second was sometimes too short, and an empty
+# pid made the checks below compare against nothing.
+for _ in $(seq 40); do P=$(ffpids | head -1); [[ -n "$P" ]] && break; sleep 0.25; done
 OUT=$(as_user /usr/local/bin/firefox 5 2>&1); rc=$?
 is "with one outside, the wrapper refuses" "$rc" "1"
 yes "and names its pid" grep -q "pid $P" <<<"$OUT"
@@ -1216,6 +1223,47 @@ sleep 10
 no "a child that ignores TERM is killed with its helper" kill -0 "$(cat /tmp/suite-stall-pid)"
 is "and nothing is left running" "$(status .root_busy)" "false"
 rm -f /usr/local/bin/nmcli /tmp/suite-stall /tmp/suite-stall-pid
+
+# The review of 0.5.2: a unit job the helper started runs in systemd, outside
+# the helper's process group, and outlasts it and its lock. Here the Firefox
+# tunnel's restart is slow, and the helper is ended the way its own deadline
+# ends it (KILL to its process group) while the restart still runs.
+mkdir -p /run/systemd/system/ff-netns.service.d
+printf '[Service]\nExecStartPre=/usr/bin/sleep 20\n' > /run/systemd/system/ff-netns.service.d/suite-stall.conf
+systemctl daemon-reload
+ffjob() { systemctl list-jobs --no-legend --plain ff-netns.service | grep -q ff-netns; }
+as_user sudo -n /usr/local/bin/vpnkit-sync firefox proton-se-2 >/dev/null 2>&1 & FFBG=$!
+for _ in $(seq 40); do ffjob && break; sleep 0.25; done
+pid=$(pgrep -f '^/usr/bin/bash /usr/local/bin/vpnkit-sync firefox proton-se-2' | tail -1)
+pgid=$(ps -o pgid= -p "${pid:-0}" 2>/dev/null | tr -d ' ')
+yes "the helper is running the Firefox tunnel's restart" test -n "$pgid"
+[[ -z "$pgid" ]] || kill -KILL -- "-$pgid" 2>/dev/null
+wait "$FFBG" 2>/dev/null; sleep 1
+no "the helper is gone" pgrep -f '^/usr/bin/bash /usr/local/bin/vpnkit-sync firefox'
+yes "and its lock with it" flock -n /run/vpnkit/servers.lock true
+yes "but the restart is still running in systemd" ffjob
+is "the status reports an unfinished operation" "$(status .root_busy)" "true"
+as_user sudo -n /usr/local/bin/vpnkit-sync sync >/dev/null 2>&1; rc=$?
+is "a second operation on the servers is refused" "$rc" "75"
+yes "arming the kill switch is not held up by it" timeout 10 /usr/local/bin/vpnkit-killswitch on proton-ca-1
+/usr/local/bin/vpnkit-killswitch off >/dev/null
+for _ in $(seq 60); do ffjob || break; sleep 1; done
+no "the restart ends" ffjob
+for _ in $(seq 20); do [[ "$(status .root_busy)" == false ]] && break; sleep 1; done
+is "then nothing is running" "$(status .root_busy)" "false"
+is "and the tunnel is on the server the record names" "$(cat /etc/vpnkit/firefox-server):$(ip netns exec ffvpn curl -4 -s --max-time 6 $LOOKUP)" "proton-se-2:10.3.0.2"
+rm -rf /run/systemd/system/ff-netns.service.d; systemctl daemon-reload
+is "the next operation runs" "$(as_user sudo -n /usr/local/bin/vpnkit-sync firefox proton-se-4 2>&1)" "firefox: proton-se-4"
+
+# A status read that fails is never "nothing is running": the helper it asks
+# is made to fail, then to answer garbage, then to hang past vpn-status's 30 s.
+cp -a /usr/local/bin/qbt-netns-status /root/suite-qns
+for body in 'exit 1' 'echo not-json' 'echo "[]"' 'echo "{\"op_running\":\"no\"}"' 'sleep 60'; do
+  printf '#!/usr/bin/bash\n%s\n' "$body" > /usr/local/bin/qbt-netns-status
+  is "status helper '$body': root_busy is not false" "$(status .root_busy)" "true"
+done
+cp -a /root/suite-qns /usr/local/bin/qbt-netns-status; rm -f /root/suite-qns
+is "the real helper again: nothing is running" "$(status .root_busy)" "false"
 
 # ---------------------------------------------------------------------------
 section "4b. Chrome direct: rules"
@@ -2927,6 +2975,8 @@ else
   no "it moves nothing aside" test -e /usr/local/lib/vpnkit/moved-aside
   is "it is installed" "$(cat /usr/local/lib/vpnkit/VERSION 2>/dev/null)" "$(cat "$PLUGIN/VERSION")"
   no "the update does not turn the Firefox tunnel on (opt-in)" systemctl is-enabled --quiet ff-netns.service
+  is "the tunnel's unit now has an end to its starts and stops" "$(systemctl show -p TimeoutStartUSec --value qbt-netns.service)" "1min"
+  is "and nothing is reported running afterwards" "$(status .root_busy)" "false"
   unmarked=""
   for f in "$PLUGIN"/system/bin/*; do
     [[ "$(sed -n 2p "/usr/local/bin/${f##*/}" 2>/dev/null)" == "$BIN_MARK" ]] || unmarked+=" ${f##*/}"

@@ -23,6 +23,33 @@ OP
 chmod 755 "$tmp/op"
 running() { ( . "$COMMON"; vpnkit_op_running ) && echo yes || echo no; }
 
+# A stand-in systemctl, so no real unit is asked: a job of the unit named in
+# $tmp/job, the state in $tmp/state ("<ActiveState> <SubState>"), and an
+# error while $tmp/broken exists.
+mkdir "$tmp/bin"
+cat > "$tmp/bin/systemctl" <<'SC'
+#!/usr/bin/env bash
+d=$(dirname "$0")/..
+[[ -e "$d/broken" ]] && exit 1
+verb=$1; shift
+units=(); skip=0
+for a in "$@"; do
+  if (( skip )); then skip=0; elif [[ "$a" == -p ]]; then skip=1; elif [[ "$a" != -* ]]; then units+=("$a"); fi
+done
+case "$verb" in
+  list-jobs)
+    job=$(cat "$d/job" 2>/dev/null) || exit 0
+    for u in "${units[@]}"; do [[ "$u" != "$job" ]] || echo "42 $job start running"; done ;;
+  show)
+    read -r as ss < "$d/state" 2>/dev/null || { as=inactive ss=dead; }
+    first=1
+    for u in "${units[@]}"; do (( first )) || echo; first=0; printf 'ActiveState=%s\nSubState=%s\n' "$as" "$ss"; done ;;
+  *) exit 1 ;;
+esac
+SC
+chmod 755 "$tmp/bin/systemctl"
+export PATH="$tmp/bin:$PATH"
+
 is "nothing is running at first" "$(running)" no
 timeout 20 "$tmp/op" a 0 15 sleep 3 & first=$!
 sleep 1
@@ -59,5 +86,33 @@ is "and the lock is free" "$(running)" no
 
 # A helper that calls another one under the same lock does not block itself.
 timeout 20 "$tmp/op" a 0 15 "$tmp/op" a 0 15 true; is "a nested call under the same lock runs" "$?" 0
+
+# The review's case of 0.5.2: a unit job the operation started (here, the
+# Firefox tunnel's restart) runs in systemd, outside its process group, and
+# outlasts it and its lock. It is part of the operation until it has ended.
+echo ff-netns.service > "$tmp/job"
+is "a pending job of a tunnel unit is reported, lock or not" "$(running)" yes
+timeout 20 "$tmp/op" servers 0 15 true 2>/dev/null; is "and the next operation on the servers is refused (75)" "$?" 75
+timeout 20 "$tmp/op" firewall 0 15 true;            is "the firewall's operations are not held up by it" "$?" 0
+( sleep 2; rm -f "$tmp/job" ) &
+timeout 20 "$tmp/op" servers 10 15 true;            is "one that may wait runs once the job has ended" "$?" 0
+wait
+is "with the job gone, nothing is running" "$(running)" no
+echo vpnkit-direct.service > "$tmp/job"
+timeout 20 "$tmp/op" firewall 0 15 true 2>/dev/null; is "a job of Chrome direct's unit holds up the firewall's" "$?" 75
+rm -f "$tmp/job"
+echo "activating start" > "$tmp/state"
+is "a unit that is starting without a job is reported" "$(running)" yes
+timeout 20 "$tmp/op" servers 0 15 true 2>/dev/null; is "and holds the next operation up" "$?" 75
+echo "deactivating stop" > "$tmp/state"
+is "so is one that is stopping" "$(running)" yes
+echo "activating auto-restart" > "$tmp/state"
+is "a tunnel waiting to retry after a failure is not (it can still be turned off)" "$(running)" no
+rm -f "$tmp/state"
+touch "$tmp/broken"
+is "when systemd cannot be asked, an operation counts as running" "$(running)" yes
+timeout 20 "$tmp/op" servers 0 15 true 2>/dev/null; is "and none starts" "$?" 75
+rm -f "$tmp/broken"
+is "everything clear: nothing is running" "$(running)" no
 
 exit "$fail"

@@ -9,6 +9,11 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/bin/ff-netns-up
 ExecStop=/usr/local/bin/ff-netns-down
+# Every start and stop has an end: the root helper that asked for it may
+# have given up, and while a job of this unit runs, its lock's next
+# operation waits (vpnkit_units_settling, common.sh).
+TimeoutStartSec=60
+TimeoutStopSec=30
 # Omarchy does not wait for the network at boot (NetworkManager-wait-online is
 # masked), so the first attempt can come too early when the config names its
 # endpoint by hostname. Until it succeeds there is no namespace, and without

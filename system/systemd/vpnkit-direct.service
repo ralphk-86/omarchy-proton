@@ -14,6 +14,11 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/bin/vpnkit-direct-rules up
 ExecStop=/usr/local/bin/vpnkit-direct-rules down
+# Every start and stop has an end: the root helper that asked for it may
+# have given up, and while a job of this unit runs, its lock's next
+# operation waits (vpnkit_units_settling, common.sh).
+TimeoutStartSec=30
+TimeoutStopSec=30
 
 [Install]
 WantedBy=multi-user.target

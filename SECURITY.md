@@ -50,7 +50,18 @@ root can open). Each runs under a time limit root enforces (`vpnkit-sync` 100 s,
 `vpnkit-direct` 50 s, the kill switch 30 s) on its whole process group (TERM, then KILL, also for a child that ignores TERM), and the lock is held
 until the last process of the operation has ended; what runs as you from there does not get
 it. A second operation waits (the kill switch up to 60 s, the others 5 s) or exits 75.
-`qbt-netns-status` reports whether one is unfinished.
+What an operation asks systemd to do (start, stop or restart `qbt-netns.service` or
+`ff-netns.service` for the servers lock; `vpnkit-direct.service` or `vpnkitdirect.slice` for
+the firewall lock) runs outside its process group and can outlast it and its lock, so until
+that job has ended it counts as part of the operation: while one of those units has a job
+queued or running, or is starting or stopping, the next operation of that lock waits and exits
+75 just the same (a tunnel waiting to retry after a failure is not counted: nothing of it runs
+then). Each of those units has a start and stop timeout of its own (60/30 s for the tunnels,
+30/30 s for Chrome direct's), so no job runs forever. `qbt-netns-status` reports whether an
+operation or such a job is unfinished, and when systemd cannot be asked, that one is. When
+`vpn-status` cannot get an answer from it (refused, failed, no answer in 30 s, not an object,
+or no plain `false`), it reports one as unfinished, never as finished; the panel starts no
+change until a status read that began after its last change ended has said `false`.
 
 **The environment is not trusted either.** With `env_reset`, sudo replaces the caller's `PATH`
 only when sudoers sets `secure_path`; without it (an older or edited `/etc/sudoers`) the

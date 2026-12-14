@@ -18,7 +18,7 @@ Panel {
   moduleName: "io.github.ralphk-86.omarchy-proton"
 
   // Must match VERSION and manifest.json (tests/check.sh verifies it).
-  readonly property string kitVersion: "0.5.2"
+  readonly property string kitVersion: "0.5.3"
 
   readonly property string statusCmd: "/usr/local/bin/vpn-status"
   readonly property string toggleCmd: "/usr/local/bin/vpn-toggle"
@@ -32,7 +32,8 @@ Panel {
   // backstop: it stops the process a few seconds after its deadline.
   // Neither can promise that a root helper has ended: that is root's part
   // (one at a time under its own deadline, vpnkit_serialize in common.sh),
-  // and `rootBusy` is what it reports.
+  // and `rootBusy` is what it reports. The panel starts nothing new until a
+  // status read has confirmed that nothing is running (waitingForRoot).
   readonly property int statusSecs: 60
   readonly property int switchSecs: 120
   readonly property int syncSecs: 120
@@ -108,8 +109,17 @@ Panel {
   property string wanted: ""
   property bool blocked: false
   // A root operation has not finished, whoever started it (also a panel that
-  // has since been unloaded).
-  property bool rootBusy: false
+  // has since been unloaded), or nobody has confirmed yet that it has. Only a
+  // status read that started after the last change ended and says so in so
+  // many words clears it; a failed, timed-out or unreadable read sets it.
+  // Starts set: a panel just loaded knows nothing yet.
+  property bool rootBusy: true
+  // The last status read could be read and asked root (else the message says
+  // so instead of "still running").
+  property bool rootKnown: false
+  // Moves on each time a change ends; a status read records it when it starts.
+  property int rootEpoch: 0
+  property int statusEpoch: -1
   property bool qbtKnown: false
   property bool qbtConfigured: true
   property bool qbtNs: false
@@ -184,6 +194,9 @@ Panel {
   readonly property bool vertical: bar ? bar.vertical : false
 
   readonly property bool busy: actionProcess.running
+  // A change the panel started is still running (each goes through root).
+  readonly property bool changing: actionProcess.running || syncProcess.running || pickProcess.running
+    || torrentProcess.running || directProcess.running || sshProcess.running || removeProcess.running
   readonly property bool syncing: syncProcess.running || pickProcess.running
   readonly property bool switchingTorrent: torrentProcess.running
   readonly property bool verifying: verifyProcess.running
@@ -363,10 +376,14 @@ Panel {
     statusProcess.command = bounded(statusSecs, demo
       ? ["cat", demoFile]
       : ["bash", "-c", "[ -x " + statusCmd + " ] || exit 127; exec " + statusCmd + " " + args])
+    statusEpoch = rootEpoch
     statusProcess.running = true
   }
 
   function applyStatus(exitCode, output) {
+    // Whatever goes wrong below, nothing has been confirmed.
+    rootBusy = true
+    rootKnown = false
     if (exitCode === 127) { installed = false; loaded = true; return }
     installed = true
     var j = null
@@ -382,8 +399,15 @@ Panel {
     killswitch = j.killswitch === true
     wanted = String(j.wanted || "")
     blocked = j.blocked === true
-    rootBusy = j.root_busy === true
     qbtKnown = j.qbt_known === true
+    // Idle only when the read ended well, root was asked, and it said false.
+    rootKnown = exitCode === 0 && qbtKnown
+    if (rootKnown && j.root_busy === false) {
+      // A read that began before the last change ended may describe the
+      // moment before it: ask again rather than trust it.
+      if (statusEpoch === rootEpoch) rootBusy = false
+      else Qt.callLater(function() { vpn.refresh(false) })
+    }
     qbtConfigured = j.qbt_configured !== false
     qbtNs = j.qbt_ns === true
     qbtTunnel = j.qbt_tunnel === true
@@ -462,11 +486,23 @@ Panel {
 
   // Asked by every action that changes something; says why nothing happens.
   function waitingForRoot() {
-    if (!rootBusy) return false
+    if (!changing && !rootBusy) return false
     message = ""
-    lastError = "The previous operation is still running. Try again in a moment."
+    lastError = !loaded ? "Still reading the status. Try again in a moment."
+      : changing ? "The previous operation is still running. Try again in a moment."
+      // Helpers older than 0.5.2 do not report whether an operation is running.
+      : needsUpdate ? "Update the system part first (top of this panel). Until the helpers match the widget, it cannot confirm that no other operation is running."
+      : rootKnown ? "The previous operation is still running. Try again in a moment."
+      : "Could not confirm that the previous operation has finished. Wait a moment and try again; if this stays, run vpn-status in a terminal."
     refresh(false)
     return true
+  }
+
+  // Called when a change ends: until a status read started after this says
+  // otherwise, its root part may still be running.
+  function changeEnded() {
+    rootEpoch += 1
+    rootBusy = true
   }
 
   function switchTo(name) {
@@ -825,6 +861,7 @@ Panel {
     running: false
     command: []
     onExited: function(exitCode) {
+      vpn.changeEnded()
       var target = vpn.pendingTarget
       vpn.pendingTarget = ""
       if (exitCode !== 0) {
@@ -842,6 +879,7 @@ Panel {
     command: []
     stderr: StdioCollector { id: torrentStderr; waitForEnd: true }
     onExited: function(exitCode) {
+      vpn.changeEnded()
       var target = vpn.pendingTorrent
       vpn.pendingTorrent = ""
       if (exitCode !== 0) vpn.lastError = String(torrentStderr.text || "").replace(/^vpnkit-sync:\s*/, "").trim() || "Could not switch the torrent server."
@@ -857,6 +895,7 @@ Panel {
     stdout: StdioCollector { id: directStdout; waitForEnd: true }
     stderr: StdioCollector { id: directStderr; waitForEnd: true }
     onExited: function(exitCode) {
+      vpn.changeEnded()
       var on = vpn.pendingDirect === "on"
       vpn.pendingDirect = ""
       if (exitCode !== 0) {
@@ -878,6 +917,7 @@ Panel {
     stdout: StdioCollector { id: sshStdout; waitForEnd: true }
     stderr: StdioCollector { id: sshStderr; waitForEnd: true }
     onExited: function(exitCode) {
+      vpn.changeEnded()
       var on = vpn.pendingSsh === "on"
       vpn.pendingSsh = ""
       if (exitCode !== 0) {
@@ -896,6 +936,7 @@ Panel {
     command: []
     stdout: StdioCollector { id: pickStdout; waitForEnd: true }
     onExited: function(exitCode) {
+      vpn.changeEnded()
       var out = String(pickStdout.text || "").trim()
       if (exitCode === 3) return            // dialog cancelled
       if (exitCode !== 0 && out === "") vpn.notify("normal", "Import failed", "Run vpn-import in a terminal to see why.")
@@ -909,7 +950,7 @@ Panel {
     running: false
     command: []
     stdout: StdioCollector { id: syncStdout; waitForEnd: true }
-    onExited: function(exitCode) { vpn.applySync(exitCode, syncStdout.text) }
+    onExited: function(exitCode) { vpn.changeEnded(); vpn.applySync(exitCode, syncStdout.text) }
   }
 
   Process {
@@ -918,6 +959,7 @@ Panel {
     command: []
     stderr: StdioCollector { id: removeStderr; waitForEnd: true }
     onExited: function(exitCode) {
+      vpn.changeEnded()
       if (exitCode !== 0) vpn.lastError = String(removeStderr.text || "").replace(/^vpnkit-sync:\s*/, "").trim() || "Could not remove the server."
       else vpn.message = "Server removed."
       vpn.refresh(true)

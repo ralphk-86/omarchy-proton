@@ -55,8 +55,10 @@ REGULAR_IF="$IFACE"
 # --- torrent namespace and kill switch --------------------------------------
 # Looking inside a namespace and at the firewall needs root, so this goes
 # through the read-only helper permitted by /etc/sudoers.d/99-vpnkit. When it
-# is not available the answer is "unknown", never a guess.
-NS_JSON=$(sudo -n /usr/local/bin/qbt-netns-status 2>/dev/null)
+# is not available, fails, takes longer than 30 s or answers something else
+# than an object, the answer is "unknown", never a guess; and an unknown
+# answer never says that no root operation is running (root_busy below).
+NS_JSON=$(timeout --kill-after=2 30 sudo -n /usr/local/bin/qbt-netns-status 2>/dev/null) || NS_JSON=""
 KNOWN=true
 jq -e 'type == "object"' >/dev/null 2>&1 <<<"$NS_JSON" || { NS_JSON='{}'; KNOWN=false; }
 
@@ -140,7 +142,7 @@ STATUS=$(jq -cn \
     killswitch:      ($ns.killswitch == true),
     wanted:          ($ns.wanted // ""),
     blocked:         $blocked,
-    root_busy:       ($ns.op_running == true),
+    root_busy:       (($known and $ns.op_running == false) | not),
     version:         $version,
     folder:          $folder,
     inbox:           $inbox,
